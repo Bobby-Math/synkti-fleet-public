@@ -61,6 +61,99 @@ I built the control-plane and orchestration logic around:
 - graceful drain and replacement failover
 - SSM-backed infrastructure configuration
 - simulation tooling for orchestration policy evaluation
+- vLLM worker lifecycle management across dynamic spot capacity
+
+## Code Glimpses
+
+### Routing requests to live workers
+This is the core shape of the request path: discover healthy workers, select one, and forward an OpenAI-compatible completion request to the current worker address.
+
+```rust
+pub async fn forward_completion(
+    &self,
+    request: CompletionRequest,
+) -> Result<CompletionResponse, RouterError> {
+    let workers = self.discover_healthy_workers().await?;
+
+    if workers.is_empty() {
+        return Err(RouterError::NoWorkersAvailable);
+    }
+
+    let worker = self.selector.select_worker(&workers)?;
+
+    let worker_url = format!(
+        "http://{}:{}/v1/chat/completions",
+        worker.private_ip, self.vllm_port
+    );
+
+    let response = self
+        .http_client
+        .post(&worker_url)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|e| RouterError::WorkerUnreachable {
+            worker: worker.instance_id.clone(),
+            reason: e.to_string(),
+        })?;
+
+    if response.status().is_success() {
+        response
+            .json::<CompletionResponse>()
+            .await
+            .map_err(|e| RouterError::InvalidResponse {
+                worker: worker.instance_id,
+                reason: e.to_string(),
+            })
+    } else {
+        Err(RouterError::WorkerError {
+            worker: worker.instance_id,
+            status: response.status().as_u16(),
+            message: response.text().await.unwrap_or_default(),
+        })
+    }
+}
+```
+
+Source inspiration: `crates/synkti/src/router.rs`
+
+### Detecting spot interruption notices
+Workers watched the EC2 metadata service for termination notices so the system could start draining and replacement before AWS reclaimed the node.
+
+```rust
+pub async fn check_notice(&self) -> Result<Option<SpotInterruptionNotice>> {
+    let response = match self.client.get(SPOT_ACTION_ENDPOINT).await {
+        Ok(data) => data,
+        Err(e) => {
+            let err_str = e.to_string();
+            if err_str.contains("404") || err_str.contains("BadStatus") {
+                return Ok(None);
+            }
+            return Ok(None);
+        }
+    };
+
+    let action: SpotInstanceAction = serde_json::from_str(response.as_ref())?;
+    let spot_action = SpotAction::from_str(action.action.as_str())
+        .ok_or_else(|| OrchestratorError::Config(format!("Unknown spot action: {}", action.action)))?;
+
+    let time = DateTime::parse_from_rfc3339(&action.time)?.with_timezone(&Utc);
+    let now = Utc::now();
+    let seconds_until = if time > now {
+        (time - now).num_seconds().max(0) as u64
+    } else {
+        0
+    };
+
+    Ok(Some(SpotInterruptionNotice {
+        action: spot_action,
+        time,
+        seconds_until_action: seconds_until,
+    }))
+}
+```
+
+Source inspiration: `crates/synkti/src/monitor.rs`
 
 ## Screenshots
 
@@ -73,17 +166,6 @@ The observer log shows the system starting up and beginning reconciliation of th
 The backend exposed a standard OpenAI-compatible chat completions interface while the observer managed the worker fleet underneath.
 
 ![API demo](assets/api-demo.png)
-
-## Technical Highlights
-
-- Rust-based control plane and orchestration logic
-- EC2 spot worker lifecycle management
-- vLLM-based inference workers
-- dynamic discovery through EC2 tags
-- interruption handling through AWS metadata service
-- graceful drain and replacement failover
-- SSM, S3, ECR, IAM, and Terraform integration
-- simulation-driven policy and cost analysis
 
 ## Outcome
 
