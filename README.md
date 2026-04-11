@@ -1,8 +1,12 @@
 # Synkti Fleet
 
-Rust-based distributed inference backend for AWS spot instances.
+A distributed systems prototype exploring spot instance orchestration for GPU inference workloads.
 
-This project explored whether GPU inference could be served economically on EC2 spot capacity while keeping a stable control plane and a standard OpenAI-compatible API surface. The system worked end-to-end on AWS with real spot instances; cost conclusions came from simulation and small-scale operational validation rather than production-scale rollout.
+Built to answer a specific question: can a Rust control plane make preemptible EC2 capacity usable for inference by handling discovery, routing, draining, and replacement automatically?
+
+Technical answer: yes. Economic answer at small scale: no.
+The prototype is shared as a systems artifact including the orchestration patterns (tag-based discovery, stateless failover, interruption-aware 
+draining) are independent of the original use case. Detailed writing on the findings at bobby-math.dev/blog/
 
 ## Why This Project Exists
 
